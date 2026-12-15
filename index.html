@@ -188,6 +188,7 @@ section.stack{gap:12px}
 .timeline .mk{position:absolute;top:5px;bottom:5px;min-width:4px;border-radius:3px;opacity:.9}
 .timeline .ph{position:absolute;top:0;bottom:0;width:2px;background:var(--ink)}
 .timeline .sel{position:absolute;top:0;bottom:0;background:var(--accent);opacity:.3}
+.timeline .hb{position:absolute;top:0;bottom:0;width:0;border-left:2px dashed var(--muted,#888);pointer-events:none}
 .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .clock{font-family:var(--f-num);font-size:1.15rem;background:var(--sunk);padding:6px 12px;border-radius:8px}
 .roster{display:grid;gap:10px;grid-template-columns:1fr 1fr}
@@ -449,7 +450,7 @@ function askYT(m){
   $("#ay-link").focus();
   $("#ay-save").onclick=()=>{const id=ytId($("#ay-link").value);if(!id){toast("That doesn't look like a YouTube link");return}closeModal();if(current===Match)Match.src="yt";upd("matches",m.id,{ytId:id});
     /* the video's title may carry the result */
-    ytMeta(id).then(j=>{const mm=byId("matches",m.id);if(!mm)return;const got=fillFromTitle(mm,j.title);if(got.length){save();refresh();toast("From the YouTube title: "+got.join(", "))}}).catch(()=>{})};
+    ytMeta(id).then(j=>{const mm=byId("matches",m.id);if(!mm)return;const got=fillFromTitle(mm,j.title);if(got.length){save();refresh();toast("From the YouTube title: "+got.join(", "))}offerJoin(mm)}).catch(()=>{})};
   const d=$("#ay-del");if(d)d.onclick=()=>{closeModal();upd("matches",m.id,{ytId:""})};
 }
 function download(blob,name){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},2000)}
@@ -600,6 +601,7 @@ function attachFile(m,f){
   const got=fillFromTitle(m,f.name);
   upd("matches",m.id,{fileName:f.name,fileSize:f.size});
   if(got.length)toast("From the file name: "+got.join(", "));
+  if(m.half)setTimeout(()=>offerJoin(byId("matches",m.id)),400);
 }
 async function pickVideo(m){
   if(window.showOpenFilePicker){
@@ -630,7 +632,144 @@ function parseCloudCode(s){const m=String(s||"").trim().match(/^(https?:\/\/[^\s
 const cloudSrc=m=>session&&m?.cloud?.name?`${API}/v/${encodeURIComponent(m.cloud.name)}?k=${encodeURIComponent(session.token)}&ws=${encodeURIComponent(curWS())}`:null;
 const isCloud=src=>/^https?:/.test(src||"");
 /* matches with a cloud copy play from it unless a file from this computer is attached */
-function linkCloud(){S.matches.forEach(m=>{const s=cloudSrc(m);if(s&&!(videoMap[m.id]&&!isCloud(videoMap[m.id])))videoMap[m.id]=s})}
+function linkCloud(){S.matches.forEach(m=>partsOf(m).forEach(p=>{const s=cloudSrc(p);if(s&&!(videoMap[p.key]&&!isCloud(videoMap[p.key])))videoMap[p.key]=s}))}
+
+/* ---------- one match in several videos (clubs that send each half separately) ----------
+   m.parts lists the match's videos in order. The first is the match's own video (m.ytId / m.cloud / m.fileName); the
+   others carry their own {ytId, cloud, fileName, duration}. Every time in the app (clips, AI moments, the timeline,
+   "where you left off") runs over the whole match: the second half starts where the first one ends.
+   A file or cloud copy for part i sits in videoMap[partKey(m,i)] (part 0 keeps the match id, as before). */
+const isMulti=m=>Array.isArray(m?.parts)&&m.parts.length>1;
+const partKey=(m,i)=>i?`${m.id}-p${i}`:m.id;
+function partsOf(m){
+  if(!isMulti(m))return [{i:0,key:m.id,ytId:m.ytId||"",cloud:m.cloud,fileName:m.fileName||"",duration:+m.duration||0,start:0}];
+  let t=0;
+  return m.parts.map((p,i)=>{const o={...(i?p:{ytId:m.ytId||"",cloud:m.cloud,fileName:m.fileName||""}),i,key:partKey(m,i),duration:+p.duration||0,start:t};t+=o.duration;return o});
+}
+/* the part that holds match time t, and the time inside that part's video */
+function partAt(m,t){const ps=partsOf(m);let p=ps[0];for(const q of ps)if(q.i&&t>=q.start-1e-3)p=q;return {p,local:Math.max(0,t-p.start)}}
+const partName=(m,i)=>partsOf(m).length===2?(i?"2nd half":"1st half"):"Part "+(i+1);
+const allFiles=m=>!!m&&partsOf(m).every(p=>videoMap[p.key]);
+const anyVideo=m=>!!m&&partsOf(m).some(p=>videoMap[p.key]||p.ytId);
+/* the file (or cloud copy) a clip plays from, and its times inside that video */
+function clipSrc(c){const m=byId("matches",c.matchId);if(!m)return null;const {p,local}=partAt(m,c.start);
+  return {p,file:videoMap[p.key]||null,ytId:p.ytId||"",start:local,end:Math.min(c.end-p.start,p.duration&&p.i<partsOf(m).length-1?p.duration:1e9)}}
+const ytAt=(m,t)=>{const {p,local}=partAt(m,t);return ytLink(p.ytId||m.ytId,local)};
+/* the length of a match's video, read from the file, the cloud copy or YouTube when it was never played here */
+async function videoLength(m){
+  if(isMulti(m)){const ps=partsOf(m),last=ps[ps.length-1];if(last.duration)return last.start+last.duration;
+    const d=await probeLength(videoMap[last.key],last.ytId);if(d)m.parts[last.i].duration=d;return d?last.start+d:0}
+  if(m.duration>0)return m.duration;
+  const d=await probeLength(videoMap[m.id],m.ytId);if(d)m.duration=d;return d;
+}
+function probeLength(src,yt){
+  if(src)return new Promise(res=>{const v=document.createElement("video");v.preload="metadata";v.muted=true;if(isCloud(src))v.crossOrigin="anonymous";
+    const done=d=>{clearTimeout(to);v.removeAttribute("src");v.load();res(d)},to=setTimeout(()=>done(0),15000);
+    v.onloadedmetadata=()=>done(isFinite(v.duration)?v.duration:0);v.onerror=()=>done(0);v.src=src});
+  if(!yt)return Promise.resolve(0);
+  const host=document.createElement("div");host.style.cssText="position:fixed;left:-9999px;top:0;width:320px;height:180px";const slot=document.createElement("div");host.appendChild(slot);document.body.appendChild(host);
+  return makeYT(slot,yt).then(p=>new Promise(res=>{let n=0;const iv=setInterval(()=>{const d=p.duration;if(d>0||++n>40){clearInterval(iv);p.destroy();host.remove();res(d||0)}},250)}))
+    .catch(()=>{host.remove();return 0});
+}
+/* a half is named in the title or file name: "1st half", "2EME MI-TEMPS", "second half", "מחצית שנייה" */
+const HALF_RE=[[1,/(?<![\p{L}\d])(1\s*(st|er|ere|ère|e|º|°)?|first|premi[eè]re?|primeira|primer|primo)\s*[-_ ]?\s*(half|mi[\s-]*temps|p[eé]riode|tempo|tiempo)(?![\p{L}])|(?<![\p{L}])(half|mi[\s-]*temps)\s*(1|one)(?!\d)|מחצית\s*(ראשונה|1)/iu],
+  [2,/(?<![\p{L}\d])(2\s*(nd|eme|ème|e|º|°)?|second|deuxi[eè]me|segund[oa]|secondo)\s*[-_ ]?\s*(half|mi[\s-]*temps|p[eé]riode|tempo|tiempo)(?![\p{L}])|(?<![\p{L}])(half|mi[\s-]*temps)\s*(2|two)(?!\d)|מחצית\s*(שנייה|שניה|2)/iu]];
+function halfOf(s){s=String(s||"").replace(/[_.]+/g," ");for(const [n,re] of HALF_RE)if(re.test(s))return n;return 0}
+const stripHalf=s=>{let x=String(s||"");HALF_RE.forEach(([,re])=>x=x.replace(new RegExp(re.source,"giu")," "));return x.replace(/[()\[\]]/g," ").replace(/\s+/g," ").replace(/^[\s\-–—,.:|]+|[\s\-–—,.:|]+$/g,"").trim()};
+const matchHalf=m=>m.half||halfOf(m.competition)||halfOf(m.fileName)||halfOf(m.cloud?.file)||0;
+/* other matches of the same two teams that can be the rest of this one */
+function halfPartners(m){
+  const pair=x=>[x.homeId,x.awayId].sort().join("|"),h=matchHalf(m);
+  return S.matches.filter(x=>x.id!==m.id&&!x.example&&pair(x)===pair(m)&&(!m.date||!x.date||x.date===m.date)&&(!h||!matchHalf(x)||matchHalf(x)!==h))
+    .sort((a,b)=>(matchHalf(a)?0:1)-(matchHalf(b)?0:1));
+}
+/* the second match's video becomes the next part of the first; its clips, numbers and analysis move along, shifted by the first one's length */
+async function joinMatches(a,b){
+  if(isMulti(b)){toast("Join that match's halves from its own page");return false}
+  if(a.analysis&&b.analysis){toast("Both videos already have an AI analysis. Remove one of them first");return false}
+  toast("Reading the length of the videos…");
+  const off=await videoLength(a);
+  if(!off){toast("Couldn't read the length of "+matchLabel(a)+"'s video. Play it once, then try again");return false}
+  const db=await videoLength(b);
+  const first=isMulti(a)?a.parts.map(p=>({...p})):[{duration:off}],i=first.length;
+  const nb={ytId:b.ytId||"",fileName:b.fileName||"",duration:db||0};if(b.cloud)nb.cloud=b.cloud;if(b.fileSize)nb.fileSize=b.fileSize;
+  a.parts=[...first,nb];a.duration=off+(db||0);
+  S.clips.forEach(c=>{if(c.matchId===b.id){c.matchId=a.id;c.start=+(c.start+off).toFixed(1);c.end=+(c.end+off).toFixed(1)}});
+  a.nums={...(b.nums||{}),...(a.nums||{})};
+  if(b.analysis&&!a.analysis)a.analysis={...b.analysis,offset:(+b.analysis.offset||0)+off};
+  if(a.homeScore==null&&b.homeScore!=null){const same=b.homeId===a.homeId;a.homeScore=same?b.homeScore:b.awayScore;a.awayScore=same?b.awayScore:b.homeScore}
+  if(!a.date&&b.date)a.date=b.date;
+  a.competition=stripHalf(a.competition)||stripHalf(b.competition);delete a.half;delete a.joinAsked;
+  const k=partKey(a,i);if(videoMap[b.id]){videoMap[k]=videoMap[b.id];delete videoMap[b.id]}
+  IDB.get(b.id).then(h=>{if(h)IDB.set(k,h)});
+  delete lastPos[b.id];
+  S.matches=S.matches.filter(x=>x.id!==b.id);
+  save();return true;
+}
+/* undo a join: every part after the first becomes a match of its own again, with its clips */
+function splitMatch(m){
+  if(!isMulti(m))return;const ps=partsOf(m),made=[];
+  for(const p of ps.slice(1)){
+    const n=add("matches",{homeId:m.homeId,awayId:m.awayId,date:m.date||"",competition:m.competition||"",homeScore:m.homeScore??null,awayScore:m.awayScore??null,
+      fileName:p.fileName||"",duration:p.duration||0,ytId:p.ytId||"",...(p.cloud?{cloud:p.cloud}:{}),...(p.fileSize?{fileSize:p.fileSize}:{}),half:p.i+1,joinAsked:true,nums:{...(m.nums||{})}});
+    const end=p.i<ps.length-1?p.start+p.duration:1e12;
+    S.clips.forEach(c=>{if(c.matchId===m.id&&c.start>=p.start-1e-3&&c.start<end){c.matchId=n.id;c.start=+(c.start-p.start).toFixed(1);c.end=+(c.end-p.start).toFixed(1)}});
+    if(videoMap[p.key]){videoMap[n.id]=videoMap[p.key];delete videoMap[p.key]}
+    made.push(n)}
+  m.duration=ps[0].duration;delete m.parts;m.half=1;m.joinAsked=true;
+  if(lastPos[m.id]>m.duration){delete lastPos[m.id];try{localStorage.setItem(POSKEY,JSON.stringify(lastPos))}catch(e){}}
+  save();return made;
+}
+/* asks once whether a match that looks like a half belongs with another match of the same teams */
+function offerJoin(m){
+  if(!m||isViewer()||isMulti(m)||m.joinAsked)return;
+  const h=matchHalf(m);if(!h)return;
+  const cand=halfPartners(m).filter(x=>!isMulti(x)||h===2);if(!cand.length)return;
+  const o=cand[0],[a,b]=h===2||matchHalf(o)===1?[o,m]:[m,o];
+  openModal(`<h2>Join the two halves?</h2>
+    <p style="margin:0">This looks like the <b>${h===1?"1st":"2nd"} half</b> of ${esc(matchLabel(m))}. There is already a video of the same two teams: <b>${esc(matchLabel(o))}</b>${matchHalf(o)?` (${matchHalf(o)===1?"1st":"2nd"} half)`:""}.</p>
+    <p class="muted" style="margin:0">Joined, they play as one match with one timeline: the 2nd half starts when the 1st one ends. Clips and stats move along. You can split them again later.</p>
+    <div class="row"><button class="btn primary" id="oj-go">Join into one match</button><button class="btn" id="oj-no">Keep separate</button></div>`);
+  $("#oj-no").onclick=()=>{m.joinAsked=true;save();closeModal()};
+  $("#oj-go").onclick=async()=>{closeModal();if(await joinMatches(a,b)){toast("Joined into one match");if(route.view==="match"&&route.id!==a.id)nav("match",a.id);else refresh(true)}};
+}
+function askJoin(m){
+  const cand=halfPartners(m).filter(x=>!isMulti(x));
+  if(!cand.length){toast("No other video of these two teams to join");return}
+  openModal(`<div class="spread"><h2>Join with another half</h2><button class="btn ghost" data-close>Close</button></div>
+    <p class="muted" style="margin:0">Pick the other video of this match. They become one match with one timeline; clips and stats move along. You can split them again later.</p>
+    <div class="list">${cand.map(x=>`<div class="item"><div class="grow"><b>${esc(matchLabel(x))}</b><div class="muted">${[x.competition,x.ytId?"YouTube":"",x.cloud?"Cloud":"",x.duration?fmt(x.duration):""].filter(Boolean).map(esc).join(" · ")}</div></div>
+      <button class="btn sm" data-jn="${esc(x.id)}:after">This one comes after</button><button class="btn sm" data-jn="${esc(x.id)}:before">This one comes before</button></div>`).join("")}</div>`);
+  $$("[data-jn]").forEach(b=>b.onclick=async()=>{const [id,where]=b.dataset.jn.split(":"),x=byId("matches",id);if(!x)return;
+    if(where==="before"&&isMulti(m)){toast("Split this match first, then join in the right order");return}
+    closeModal();const [p,q]=where==="after"?[m,x]:[x,m];if(await joinMatches(p,q)){toast("Joined into one match");if(route.id!==p.id)nav("match",p.id);else refresh(true)}});
+}
+function askParts(m){
+  const ps=partsOf(m);
+  openModal(`<div class="spread"><h2>Videos of this match</h2><button class="btn ghost" data-close>Close</button></div>
+    <div class="list">${ps.map(p=>`<div class="item"><div class="grow"><b>${esc(partName(m,p.i))}</b><div class="muted">${[p.duration?fmt(p.duration):"",p.ytId?"YouTube ✓":"",p.cloud?"Cloud ✓":"",videoMap[p.key]&&!isCloud(videoMap[p.key])?"File attached":p.fileName?"File: "+p.fileName:""].filter(Boolean).map(esc).join(" · ")||"No video"}</div></div>
+      <button class="btn sm" data-pf="${p.i}">${videoMap[p.key]&&!isCloud(videoMap[p.key])?"Replace file":"Attach file"}</button>${cloudCfg()&&!isViewer()?`<button class="btn sm" data-pc="${p.i}">${cloudRuns[p.key]?"Copying…":"From a download link"}</button>`:""}</div>`).join("")}</div>
+    ${isViewer()?"":`<div class="row"><button class="btn ghost" id="pp-join">+ Join another video of these teams</button><button class="btn ghost danger" id="pp-split">Split into separate matches</button></div>`}`);
+  $$("[data-pf]").forEach(b=>b.onclick=()=>{closeModal();pickPartFile(m,+b.dataset.pf)});
+  $$("[data-pc]").forEach(b=>b.onclick=()=>askCloud(m,+b.dataset.pc));
+  const j=$("#pp-join");if(j)j.onclick=()=>{closeModal();askJoin(m)};
+  const s=$("#pp-split");if(s)s.onclick=e=>armDelete(e.currentTarget,()=>{closeModal();const made=splitMatch(m);toast(`Split into ${made.length+1} matches`);refresh(true)});
+}
+/* a file from this computer for one part of a match */
+async function pickPartFile(m,i){
+  if(!i){pickVideo(m);return}
+  const k=partKey(m,i),take=f=>{if(videoMap[k]&&!isCloud(videoMap[k]))URL.revokeObjectURL(videoMap[k]);videoMap[k]=URL.createObjectURL(f);
+    if(m.parts[i]){m.parts[i].fileName=f.name;m.parts[i].fileSize=f.size}save();if(current===Match&&route.id===m.id){Match.src="file";Match.update()}};
+  if(window.showOpenFilePicker){
+    try{const [h]=await window.showOpenFilePicker({types:[{description:"Video",accept:{"video/*":[".mp4",".mov",".m4v",".webm",".mkv",".avi"]}}]});await IDB.set(k,h);take(await h.getFile());return}
+    catch(e){if(e&&e.name==="AbortError")return}}
+  const inp=document.createElement("input");inp.type="file";inp.accept="video/*";inp.onchange=()=>{const f=inp.files[0];if(f)take(f)};inp.click();
+}
+/* files of the other parts picked on this computer before come back by themselves when the browser still allows it */
+async function restoreParts(m){let n=0;
+  for(const p of partsOf(m).slice(1)){if(videoMap[p.key])continue;const h=await IDB.get(p.key);if(!h||!h.queryPermission)continue;
+    try{if(await h.queryPermission({mode:"read"})==="granted"){videoMap[p.key]=URL.createObjectURL(await h.getFile());n++}}catch(e){}}
+  return n}
 /* every call carries the session and the open space; a session the server no longer accepts (device switched off,
    account switched off, expired) signs this device out */
 async function api(path,{method="GET",body,ws}={}){
@@ -652,58 +791,63 @@ const cloudPct=st=>Math.round(Object.keys(st.done).length/st.parts*100);
 function showCloudProgress(id){const st=cloudRuns[id];if(!st)return;const p=cloudPct(st);
   $$(`[data-cloudprog="${id}"]`).forEach(el=>{const b=el.querySelector("i");if(b)b.style.width=p+"%";const t=el.querySelector("span");if(t)t.textContent=`Copying to the cloud: ${p}% of ${gb(st.size)}`})}
 /* the copy runs in 100 MB parts, three at a time; each finished part is remembered, so a closed page resumes where it stopped */
-async function runCopy(m,link,resume){
-  const st=resume||{...(await cloudApi("/start",{link,id:m.id})),link,done:{}};
-  cloudRuns[m.id]=st;const jobs=loadJobs();jobs[m.id]=st;saveJobs(jobs);
-  if(cloudModalOpen(m.id))askCloud(m);
+/* i: which part of a match in several videos (0 = the match's own video) */
+async function runCopy(m,link,resume,i=0){
+  const K=partKey(m,i);
+  const st=resume||{...(await cloudApi("/start",{link,id:K})),link,done:{},part:i};
+  cloudRuns[K]=st;const jobs=loadJobs();jobs[K]=st;saveJobs(jobs);
+  if(cloudModalOpen(K))askCloud(m,i);
   if(current===Match&&route.id===m.id)Match.update();
-  showCloudProgress(m.id);
+  showCloudProgress(K);
   let next=1,failed=null;
   const lane=async()=>{while(!failed){while(st.done[next])next++;const n=next++;if(n>st.parts)return;
     for(let t=0;;t++){try{const r=await cloudApi("/part",{name:st.name,uploadId:st.uploadId,n,size:st.size,direct:st.direct,link:st.link});
-        if(r.direct)st.direct=r.direct;st.done[n]=r.part;const j=loadJobs();j[m.id]=st;saveJobs(j);showCloudProgress(m.id);break}
+        if(r.direct)st.direct=r.direct;st.done[n]=r.part;const j=loadJobs();j[K]=st;saveJobs(j);showCloudProgress(K);break}
       catch(e){if(t>=3){failed=e;return}await new Promise(r=>setTimeout(r,3000*(t+1)))}}}};
   try{
     await Promise.all([lane(),lane(),lane()]);
     if(failed)throw failed;
     const parts=Object.keys(st.done).map(Number).sort((a,b)=>a-b).map(n=>st.done[n]);
     await cloudApi("/complete",{name:st.name,uploadId:st.uploadId,parts});
-    const j=loadJobs();delete j[m.id];saveJobs(j);delete cloudRuns[m.id];
+    const j=loadJobs();delete j[K];saveJobs(j);delete cloudRuns[K];
     const mm=byId("matches",m.id);if(!mm)return;
-    if(videoMap[m.id]&&isCloud(videoMap[m.id]))delete videoMap[m.id];
-    mm.cloud={name:st.name,size:st.size,service:st.service,file:st.file};if(!mm.fileName)mm.fileName=st.file;
-    const got=fillFromTitle(mm,st.file);
-    linkCloud();if(current===Match&&route.id===m.id)Match.src="file";save();refresh();closeCloudModal(m.id);
-    toast(`The video of ${matchLabel(mm)} is in the cloud${got.length?". From the file name: "+got.join(", "):""}`);
-  }catch(e){delete cloudRuns[m.id];toast("The copy stopped: "+e.message+". Open the match and press Resume");refresh();closeCloudModal(m.id)}
+    const tgt=i?mm.parts?.[i]:mm;if(!tgt)return;
+    if(videoMap[K]&&isCloud(videoMap[K]))delete videoMap[K];
+    tgt.cloud={name:st.name,size:st.size,service:st.service,file:st.file};if(!tgt.fileName)tgt.fileName=st.file;
+    const got=i?[]:fillFromTitle(mm,st.file);
+    linkCloud();if(current===Match&&route.id===m.id)Match.src="file";save();refresh();closeCloudModal(K);
+    toast(`The video of ${matchLabel(mm)}${isMulti(mm)?" ("+partName(mm,i)+")":""} is in the cloud${got.length?". From the file name: "+got.join(", "):""}`);
+    if(!i)offerJoin(mm);
+  }catch(e){delete cloudRuns[K];toast("The copy stopped: "+e.message+". Open the match and press Resume");refresh();closeCloudModal(K)}
 }
 const cloudModalOpen=id=>$("#modal-root .modal")?.dataset.cloud===id;
 const closeCloudModal=id=>{if(cloudModalOpen(id))closeModal()};
-function askCloud(m){
+function askCloud(m,i=0){
+  const K=partKey(m,i),tgt=i?m.parts?.[i]||{}:m;
   if(!cloudCfg()){openModal(`<div class="spread"><h2>Match video from a download link</h2><button class="btn ghost" data-close>Close</button></div>
     <p style="margin:0">To copy videos from WeTransfer, Google Drive, Dropbox, Veo and other download links straight into the platform, connect your cloud storage first: open <b>Settings</b> and paste your connection code.</p>
     <div class="row"><button class="btn primary" id="cl-set">Open Settings</button></div>`);$("#cl-set").onclick=()=>{closeModal();$("#nav-settings").click()};return}
-  const run=cloudRuns[m.id],job=!run&&loadJobs()[m.id];
-  openModal(`<div class="spread"><h2>Match video from a download link</h2><button class="btn ghost" data-close>Close</button></div>
-    <p class="muted" style="margin:0">Paste the download link the club sent: WeTransfer, SwissTransfer, Google Drive, Dropbox, OneDrive, Box, MediaFire, pCloud, a direct link to a video file, or a Veo match link. The file must be shared with <b>anyone with the link</b> (in Veo: set the match to <b>Public</b>). The video is copied straight into your cloud storage, nothing downloads to this computer, and it plays from any device.</p>
-    ${run?`<div class="stack" data-cloudprog="${esc(m.id)}" style="gap:6px"><span>Copying to the cloud…</span><div class="bar"><i></i></div></div>
+  const run=cloudRuns[K],job=!run&&loadJobs()[K];
+  openModal(`<div class="spread"><h2>${isMulti(m)?esc(partName(m,i))+": video":"Match video"} from a download link</h2><button class="btn ghost" data-close>Close</button></div>
+    <p class="muted" style="margin:0">Paste the download link the club sent: WeTransfer, SwissTransfer, TransferNow, Google Drive, Dropbox, OneDrive, Box, MediaFire, pCloud, a Veo match link, a direct link to a video file, or the download page of another site (the video is looked for on the page). The file must be shared with <b>anyone with the link</b> (in Veo: set the match to <b>Public</b>). The video is copied straight into your cloud storage, nothing downloads to this computer, and it plays from any device.</p>
+    ${run?`<div class="stack" data-cloudprog="${esc(K)}" style="gap:6px"><span>Copying to the cloud…</span><div class="bar"><i></i></div></div>
       <p class="muted" style="margin:0">You can close this window and keep working. Keep this page open until it finishes.</p>`
     :`${job?`<div class="notice">A copy of <b>${esc(job.file)}</b> stopped at ${cloudPct(job)}%.<div class="row" style="margin-top:8px"><button class="btn primary" id="cl-resume">Resume</button><button class="btn ghost" id="cl-drop">Start over</button></div></div>`:""}
       <label class="f">Download link<input id="cl-link" type="url" dir="ltr" placeholder="https://we.tl/…  ·  drive.google.com/file/d/…  ·  dropbox.com/…  ·  app.veo.co/matches/…" value="${esc(job?.link||"")}"></label>
       <div class="row"><button class="btn" id="cl-check">Check link</button></div><div id="cl-out"></div>`}`);
-  $("#modal-root .modal").dataset.cloud=m.id;
-  if(run){showCloudProgress(m.id);return}
+  $("#modal-root .modal").dataset.cloud=K;
+  if(run){showCloudProgress(K);return}
   const out=$("#cl-out");
-  if(job){$("#cl-resume").onclick=()=>runCopy(m,job.link,job);
-    $("#cl-drop").onclick=async()=>{try{await cloudApi("/abort",{name:job.name,uploadId:job.uploadId})}catch(e){}const j=loadJobs();delete j[m.id];saveJobs(j);askCloud(m)}}
+  if(job){$("#cl-resume").onclick=()=>runCopy(m,job.link,job,i);
+    $("#cl-drop").onclick=async()=>{try{await cloudApi("/abort",{name:job.name,uploadId:job.uploadId})}catch(e){}const j=loadJobs();delete j[K];saveJobs(j);askCloud(m,i)}}
   $("#cl-check").onclick=async()=>{const link=$("#cl-link").value.trim();if(!link){toast("Paste the link first");return}
     out.innerHTML=`<p class="muted">Reading the link…</p>`;
     try{const r=await cloudApi("/resolve",{link});
       out.innerHTML=`<div class="item"><div class="grow"><b>${esc(r.name)}</b><div class="muted">${gb(r.size)} · from ${esc(r.service)}${r.files>1&&/Transfer/.test(r.service)?` · the largest video of ${r.files} files`:""}</div></div></div>
-        ${m.cloud?`<p class="muted">This replaces the video already in the cloud for this match.</p>`:""}
+        ${tgt.cloud?`<p class="muted">This replaces the video already in the cloud for this ${isMulti(m)?"part":"match"}.</p>`:""}
         <div class="row" style="margin-top:8px"><button class="btn primary" id="cl-go">Copy to the cloud</button></div>`;
       $("#cl-go").onclick=()=>{out.innerHTML=`<p class="muted">Starting…</p>`;
-        runCopy(m,link).catch(e=>{if(cloudModalOpen(m.id)&&$("#cl-out"))$("#cl-out").innerHTML=`<div class="notice">${esc(e.message)}</div>`})}}
+        runCopy(m,link,null,i).catch(e=>{if(cloudModalOpen(K)&&$("#cl-out"))$("#cl-out").innerHTML=`<div class="notice">${esc(e.message)}</div>`})}}
     catch(e){out.innerHTML=`<div class="notice">${esc(e.message)}</div>`}};
 }
 window.addEventListener("beforeunload",e=>{if(Object.keys(cloudRuns).length){e.preventDefault();e.returnValue=""}});
@@ -760,6 +904,60 @@ function makeYT(el,videoId,onErr){
       addEventListener(){},
       destroy(){try{p.destroy()}catch(e){}try{f.remove()}catch(e){}}};
   }));
+}
+
+/* a match in several videos, wrapped so it behaves like one <video>: currentTime and duration run over the whole match,
+   seeking crosses into the right part, and the next part starts by itself when one ends.
+   o.prefer "file" | "yt": which source to use for a part that has both */
+function makeChain(box,m,o){
+  const ps=partsOf(m);let idx=-1,inner=null,kind=null,want=false,busy=false,dead=false,gen=0,tgt=0;
+  const srcOf=p=>{const f=videoMap[p.key],y=p.ytId;return o.prefer==="yt"?(y?{yt:y}:f?{file:f}:null):(f?{file:f}:y?{yt:y}:null)};
+  const drop=()=>{if(inner&&inner.isYT)inner.destroy();else if(inner){inner.pause();inner.removeAttribute("src");inner.load()}inner=null;kind=null};
+  const noteLength=(p,d)=>{if(!(d>0)||p.duration)return;   // a part's length is only filled in once: later parts' times hang on it
+    if(p.i)m.parts[p.i].duration=d;else m.parts[0].duration=d;p.duration=d;let t=0;ps.forEach(q=>{q.start=t;t+=q.duration});
+    m.duration=t;o.onLength&&o.onLength()};
+  async function go(i,local,play){
+    const my=++gen,p=ps[i],s=srcOf(p);idx=i;busy=true;want=play;tgt=local;
+    if(!s){drop();busy=false;o.onPart&&o.onPart(i);o.onMissing&&o.onMissing(i);return}
+    try{
+      if(s.file){
+        if(kind!=="file"){drop();const cl=isCloud(s.file);box.innerHTML=`<video id="vid" controls playsinline preload="auto"${cl?` crossorigin="anonymous"`:""}></video>`;inner=box.querySelector("video");kind="file";
+          inner.addEventListener("error",()=>{if(!dead&&inner&&inner.src)toast(`${partName(m,idx)}: the video didn't load. Check your internet connection`)})}
+        if(inner.dataset.src!==s.file){inner.dataset.src=s.file;inner.src=s.file;await once(inner,"loadedmetadata");if(my!==gen)return}
+        noteLength(p,inner.duration);
+        inner.currentTime=Math.min(tgt,Math.max(0,(inner.duration||1e9)-.5));
+        if(want)inner.play().catch(()=>{});
+      }else{
+        if(kind!=="yt"){drop();box.innerHTML=`<div class="ytslot" id="yt-slot"></div>`;
+          const w=await makeYT($("#yt-slot",box),s.yt,msg=>toast(partName(m,idx)+": "+msg));if(my!==gen||dead){w.destroy();return}inner=w;kind="yt";
+          /* seeking a YouTube video that never played starts it: cue it at the right second instead */
+          if(want){inner.currentTime=local;inner.play()}else if(local>0)try{inner.yt.cueVideoById({videoId:s.yt,startSeconds:local})}catch(e){}}
+        else if(inner.videoId()!==s.yt){if(want)inner.load(s.yt,local);else try{inner.yt.cueVideoById({videoId:s.yt,startSeconds:local})}catch(e){}}
+        else{inner.currentTime=local;if(want)inner.play()}
+        const yp=p,w=inner;setTimeout(()=>{if(!dead&&inner===w)noteLength(yp,w.duration)},2500);
+      }
+    }catch(e){if(my===gen){busy=false;toast(webOrigin()||s.file?"The video didn't load":"YouTube only plays from your published site address")}return}
+    if(my!==gen)return;
+    setTimeout(()=>{if(my!==gen||dead)return;busy=false;if(want&&inner&&inner.paused)Promise.resolve(inner.play()).catch(()=>{})},kind==="yt"?1200:300);
+    o.onPart&&o.onPart(i);o.onReady&&o.onReady();
+  }
+  /* the next part starts when one ends */
+  const tick=setInterval(()=>{if(dead||busy||!inner||idx>=ps.length-1)return;
+    const d=inner.duration;if(inner.ended||(d>0&&inner.currentTime>=d-.3&&!inner.paused))go(idx+1,0,true)},250);
+  const at=t=>partAt(m,Math.max(0,t));
+  const c={isChain:true,
+    get currentTime(){const p=ps[idx];if(!p)return 0;return p.start+(inner&&!busy?inner.currentTime:tgt)},
+    set currentTime(t){const {p,local}=at(t);if(p.i===idx&&inner&&!busy)inner.currentTime=local;else if(p.i===idx&&busy&&kind==="file"&&inner){tgt=local;inner.currentTime=local}else go(p.i,local,!c.paused)},
+    get duration(){const t=ps.reduce((s,p)=>s+p.duration,0);return t||(inner?inner.duration:0)},
+    get paused(){return busy?!want:(inner?inner.paused:true)},
+    get ended(){return idx===ps.length-1&&!!inner&&inner.ended},
+    get part(){return idx},
+    play(){want=true;if(inner&&!busy)return Promise.resolve(inner.play()).catch(()=>{});return Promise.resolve()},
+    pause(){want=false;if(inner)inner.pause()},
+    addEventListener(){},
+    destroy(){dead=true;gen++;clearInterval(tick);drop()}};
+  const first=at(o.start||0);go(first.p.i,first.local,false);
+  return c;
 }
 
 /* ---------- router ---------- */
@@ -876,8 +1074,11 @@ function teamCase(w){
   return w.replace(/[.\-]/g,"").length<=3?w:w.charAt(0)+w.slice(1).toLowerCase().replace(/([\-'’])(\p{L})/gu,(m,a,b)=>a+b.toUpperCase());
 }
 function parseMatchTitle(title){
-  const r={home:"",away:"",homeScore:null,awayScore:null,date:"",competition:""};
-  let s=String(title||"").replace(/[\u{1F000}-\u{1FAFF}☀-➿️]/gu," ").replace(/\((\d{1,2})\)/g," $1 ").replace(/\s+/g," ").trim();
+  const r={home:"",away:"",homeScore:null,awayScore:null,date:"",competition:"",half:halfOf(title)};
+  let s=String(title||"").replace(/[\u{1F000}-\u{1FAFF}☀-➿️]/gu," ");
+  /* "(1st half)", "1ERE MI-TEMPS": which half it is, not part of a team's name or the competition */
+  HALF_RE.forEach(([,re])=>s=s.replace(new RegExp(re.source,"giu")," "));
+  s=s.replace(/\((\d{1,2})\)/g," $1 ").replace(/\s+/g," ").trim();
   let m=s.match(/\b(20\d\d)[-./](\d{1,2})[-./](\d{1,2})\b/);
   if(m){r.date=`${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;s=s.replace(m[0]," ")}
   else if((m=s.match(/\b(\d{1,2})[-./](\d{1,2})[-./](20\d\d|\d\d)\b/))){r.date=`${m[3].length===2?"20"+m[3]:m[3]}-${pad2(m[2])}-${pad2(m[1])}`;s=s.replace(m[0]," ")}
@@ -908,6 +1109,7 @@ function fillFromTitle(m,title){
     const same=Math.max(teamScore(r.home,h.name),teamScore(r.away,a.name)),flip=Math.max(teamScore(r.home,a.name),teamScore(r.away,h.name));
     if(Math.max(same,flip)>=.6){[m.homeScore,m.awayScore]=same>=flip?[r.homeScore,r.awayScore]:[r.awayScore,r.homeScore];got.push(`score ${m.homeScore}–${m.awayScore}`)}}
   if(r.date&&!m.date){m.date=r.date;got.push("date "+r.date)}
+  if(r.half&&!m.half&&!isMulti(m)){m.half=r.half;got.push(r.half===1?"1st half":"2nd half")}
   return got;
 }
 /* "ASEC Mimosas U17" and "Asec Mimosas" are the same club; "FC", "Academy" and age groups don't tell clubs apart */
@@ -1004,7 +1206,7 @@ function openCrestPicker(t){
   if(!t.crestData)search();
 }
 function wireMatchForm(onCancel){
-  const form=$("#match-form"),crests={home:null,away:null};let thumb=null,scanned="";
+  const form=$("#match-form"),crests={home:null,away:null};let thumb=null,scanned="",half=0;
   const showCrest=k=>{const t=byId("teams",$("#mf-"+k).value);$("#mf-crest-"+k).innerHTML=crests[k]?crest({crestData:crests[k]}):crest(t||{name:$(`#mf-${k}-name`).value,primary:$(`#mf-${k}-primary`).value,secondary:$(`#mf-${k}-secondary`).value})};
   /* a side's panel opens for a new team, or for an existing team that still has no crest */
   const toggleSide=k=>{const v=$("#mf-"+k).value,t=byId("teams",v),p=$("#mf-side-"+k);
@@ -1020,14 +1222,14 @@ function wireMatchForm(onCancel){
   const scan=async()=>{
     const id=ytId($("#mf-yt").value),box=$("#mf-scan");
     if(!id||id===scanned)return;scanned=id;
-    const dup=S.matches.find(m=>m.ytId===id);
+    const dup=S.matches.find(m=>partsOf(m).some(p=>p.ytId===id));
     box.innerHTML=`<span class="muted">Reading the video…</span>`;
     const [meta,img]=await Promise.all([ytMeta(id).catch(()=>null),loadThumb(id)]);
     if(scanned!==id)return;
     thumb=img;
     const dupNote=dup?`<div class="notice">This video is already saved in <a href="#/match/${esc(dup.id)}">${esc(matchLabel(dup))}</a></div>`:"";
     if(!meta){box.innerHTML=dupNote+`<span class="muted">Couldn't read the video title. Select the teams manually.</span>`;["home","away"].forEach(toggleSide);return}
-    const g=parseMatchTitle(meta.title);
+    const g=parseMatchTitle(meta.title);half=g.half||0;
     const found=[];
     ["home","away"].forEach(k=>{const name=g[k];if(!name)return;const t=findTeam(name),sel=$("#mf-"+k);
       if(t){sel.value=t.id;$("#mf-hint-"+k).innerHTML=`<span class="tag upd">Already in your vault</span>`}
@@ -1038,7 +1240,7 @@ function wireMatchForm(onCancel){
     if(g.competition&&!$("#mf-comp").value)$("#mf-comp").value=g.competition;
     ["home","away"].forEach(toggleSide);
     box.innerHTML=dupNote+`<div class="row" style="gap:10px;align-items:center">${img?`<img src="${esc(img.src)}" alt="" style="width:96px;border-radius:6px">`:""}<span><b dir="auto">${esc(meta.title)}</b><br>`+
-      (found.length===2?`Detected: ${esc(g.home)} vs ${esc(g.away)}. Check and fix if needed.`:`Couldn't find both teams in the title. Select them manually.`)+`</span></div>`;
+      (found.length===2?`Detected: ${esc(g.home)} vs ${esc(g.away)}${half?` (${half===1?"1st":"2nd"} half)`:""}. Check and fix if needed.`:`Couldn't find both teams in the title. Select them manually.`)+`</span></div>`;
   };
   $("#mf-yt").addEventListener("input",()=>{clearTimeout(scan._t);scan._t=setTimeout(scan,350)});
   ["home","away"].forEach(toggleSide);
@@ -1056,8 +1258,10 @@ function wireMatchForm(onCancel){
         ids[k]=same&&teamScore(name,same.name)===1?same.id:add("teams",{name,country:$(`#mf-${k}-country`).value,city:"",ageGroup:"",primary:$(`#mf-${k}-primary`).value,secondary:$(`#mf-${k}-secondary`).value,crestData:crests[k]}).id}
       else{ids[k]=v;const t=byId("teams",v);if(crests[k]&&t&&!t.crestData)t.crestData=crests[k]}}
     const hs=$("#mf-hs").value,as=$("#mf-as").value;
-    const m=add("matches",{homeId:ids.home,awayId:ids.away,date:$("#mf-date").value||"",competition:$("#mf-comp").value.trim(),homeScore:hs===""?null:+hs,awayScore:as===""?null:+as,fileName:"",duration:0,ytId:yid});
+    const m=add("matches",{homeId:ids.home,awayId:ids.away,date:$("#mf-date").value||"",competition:$("#mf-comp").value.trim(),homeScore:hs===""?null:+hs,awayScore:as===""?null:+as,fileName:"",duration:0,ytId:yid,...(half&&yid?{half}:{})});
     nav("match",m.id);
+    /* the other half of the same two teams may already be here: offer to make them one match */
+    if(m.half)setTimeout(()=>offerJoin(byId("matches",m.id)),400);
   };
 }
 function matchCards(ms){
@@ -1066,7 +1270,7 @@ function matchCards(ms){
     return `<a class="panel card" href="#/match/${esc(m.id)}">${m.ytId?`<img class="thumb" alt="" loading="lazy" src="https://i.ytimg.com/vi/${esc(m.ytId)}/mqdefault.jpg">`:""}
       <div class="spread"><span class="muted num">${esc(m.date||"No date")}</span><span class="row">${m.example?'<span class="ex">Example</span>':""}<span class="muted">${esc(m.competition||"")}</span></span></div>
       <div class="vs"><div class="side">${crest(h)}<b>${esc(h?.name||"?")}</b></div><div>${scoreHtml(m)}</div><div class="side">${crest(a)}<b>${esc(a?.name||"?")}</b></div></div>
-      <div class="spread"><span class="muted">${[m.ytId?"YouTube":"",videoMap[m.id]?"File attached":m.fileName?"File: "+esc(m.fileName):""].filter(Boolean).join(" · ")||"No video yet"}</span><span><b class="num">${n}</b> <span class="muted">clips</span></span></div>
+      <div class="spread"><span class="muted">${[isMulti(m)?partsOf(m).length+" halves joined":"",m.ytId?"YouTube":"",videoMap[m.id]?"File attached":m.fileName?"File: "+esc(m.fileName):""].filter(Boolean).join(" · ")||"No video yet"}</span><span><b class="num">${n}</b> <span class="muted">clips</span></span></div>
       <div class="row card-acts"><button class="btn sm" type="button" data-medit="${esc(m.id)}">Edit</button><button class="btn ghost danger sm" type="button" data-mdel="${esc(m.id)}" title="Delete (you can undo)">Delete</button></div>
     </a>`}).join("")}</div>`;
 }
@@ -1314,7 +1518,7 @@ const Match={
   unmount(){closeQV();clearInterval(this._clock);clearInterval(this._prev);
     /* route already points where we are going: offer the way back only on a player profile */
     backTo=null;if(this.v){const t=this.v.currentTime;keepPos(this._mid,t);if(t>3&&route.view==="player")backTo={id:this._mid,t}}
-    if(this.v&&this.v.isYT)this.v.destroy();this.v=null;this.src=null},
+    if(this.v&&this.v.destroy)this.v.destroy();this.v=null;this.src=null},
   redrawLists(){const m=this.match();if(!m)return;const h=byId("teams",m.homeId),a=byId("teams",m.awayId);
     this.renderSquads(m,h,a);this.renderClips(m);if(!recording())this.renderTagPanel(m,h,a)},
   match(){return byId("matches",route.id)},
@@ -1355,9 +1559,11 @@ const Match={
     $("#m-head").innerHTML=`<div class="panel"><div class="vs"><a class="side" href="#/team/${esc(h?.id)}" style="color:inherit;text-decoration:none">${crest(h,"lg")}<b>${esc(h?.name)}</b><span class="muted">${flag(h?.country,"sm")} ${esc(CN[h?.country]||"")}</span></a>
       <div style="text-align:center;display:flex;flex-direction:column;gap:2px;align-items:center">${scoreHtml(m)}<span class="muted num">${esc(m.date||"")}</span><span class="muted">${esc(m.competition||"")}</span>${m.example?'<span class="ex">Example</span>':""}</div>
       <a class="side" href="#/team/${esc(a?.id)}" style="color:inherit;text-decoration:none">${crest(a,"lg")}<b>${esc(a?.name)}</b><span class="muted">${flag(a?.country,"sm")} ${esc(CN[a?.country]||"")}</span></a></div>
-      <div class="row" style="justify-content:center;margin-top:8px">${[h,a].map(t=>t&&!t.crestData?`<button class="btn sm" data-crestfor="${esc(t.id)}">Add ${esc(t.name)} crest</button>`:"").join("")}<button class="btn sm" id="m-edit">Edit match details</button></div></div>`;
+      <div class="row" style="justify-content:center;margin-top:8px">${[h,a].map(t=>t&&!t.crestData?`<button class="btn sm" data-crestfor="${esc(t.id)}">Add ${esc(t.name)} crest</button>`:"").join("")}<button class="btn sm" id="m-edit">Edit match details</button>${!isViewer()&&halfPartners(m).some(x=>!isMulti(x))?`<button class="btn sm" id="m-join">Join with another half</button>`:""}</div>
+      ${isMulti(m)?`<p class="muted" style="text-align:center;margin:6px 0 0">One match from ${partsOf(m).length} videos (${partsOf(m).map(p=>esc(partName(m,p.i))+(p.duration?" "+fmt(p.duration):"")).join(" + ")})</p>`:""}</div>`;
     $$("[data-crestfor]").forEach(b=>b.onclick=()=>openCrestPicker(byId("teams",b.dataset.crestfor)));
     $("#m-edit").onclick=()=>editMatch(m);
+    const mj=$("#m-join");if(mj)mj.onclick=()=>askJoin(m);
     this.buildVideo(m);
     this.renderTimeline(m);
     this.renderTagPanel(m,h,a);
@@ -1378,13 +1584,18 @@ const Match={
     $$("[data-sheet]").forEach(b=>b.onclick=()=>openImport(byId("teams",b.dataset.sheet),m));
   },
   buildVideo(m){
-    if(!this.src||(this.src==="file"&&!videoMap[m.id])||(this.src==="yt"&&!m.ytId))this.src=videoMap[m.id]?"file":m.ytId?"yt":"file";
-    const key=[m.id,videoMap[m.id]||"",m.ytId||"",this.src,!!cloudRuns[m.id],!!cloudCfg()].join("|");
+    const multi=isMulti(m),ps=partsOf(m),hasF=ps.some(p=>videoMap[p.key]),hasY=ps.some(p=>p.ytId);
+    if(multi){if(!this.src||(this.src==="file"&&!hasF)||(this.src==="yt"&&!hasY))this.src=hasF?"file":"yt"}
+    else if(!this.src||(this.src==="file"&&!videoMap[m.id])||(this.src==="yt"&&!m.ytId))this.src=videoMap[m.id]?"file":m.ytId?"yt":"file";
+    const key=multi?["multi",m.id,ps.map(p=>(videoMap[p.key]||"")+"/"+p.ytId+"/"+p.duration).join(","),this.src,ps.some(p=>cloudRuns[p.key]),!!cloudCfg()].join("|")
+      :[m.id,videoMap[m.id]||"",m.ytId||"",this.src,!!cloudRuns[m.id],!!cloudCfg()].join("|");
     if(this._key===key)return;this._key=key;
-    if(this.v&&this.v.isYT)this.v.destroy();
+    const keepT=this.v&&this._resume==null&&this._mid===m.id?this.v.currentTime:null;
+    if(this.v&&this.v.destroy)this.v.destroy();
     this.v=null;
+    if(keepT>0)this._resume=keepT;
     const box=$("#vbox"),ctrl=$("#ctrl");
-    const switcher=(m.ytId&&videoMap[m.id])?`<span class="srcswitch" role="group" aria-label="Video source"><button data-src="file" aria-pressed="${this.src==="file"}">File</button><button data-src="yt" aria-pressed="${this.src==="yt"}">YouTube</button></span>`:"";
+    const switcher=multi?(hasF&&hasY?`<span class="srcswitch" role="group" aria-label="Video source"><button data-src="file" aria-pressed="${this.src==="file"}">File</button><button data-src="yt" aria-pressed="${this.src==="yt"}">YouTube</button></span>`:""):(m.ytId&&videoMap[m.id])?`<span class="srcswitch" role="group" aria-label="Video source"><button data-src="file" aria-pressed="${this.src==="file"}">File</button><button data-src="yt" aria-pressed="${this.src==="yt"}">YouTube</button></span>`:"";
     const tools=extra=>`<span class="clock" id="clock">0:00.0</span>
         <button class="btn sm" data-sk="-5" title="Back 5 seconds">−5</button><button class="btn sm" data-sk="-1">−1</button><button class="btn sm" data-sk="1">+1</button><button class="btn sm" data-sk="5">+5</button>
         <button class="btn rec" id="b-rec">${recLabel()}</button>
@@ -1395,7 +1606,9 @@ const Match={
       $$("[data-src]",ctrl).forEach(b=>b.onclick=()=>{const t=this.v?this.v.currentTime:0;this.src=b.dataset.src;this._resume=t;this.buildVideo(m)});
       const sw=$("#b-swap");if(sw)sw.onclick=()=>pickVideo(m);
       const af=$("#b-addfile");if(af)af.onclick=()=>pickVideo(m);
-      const cy=$("#b-ytlink");if(cy)cy.onclick=()=>copyText(ytLink(m.ytId,this.v?this.v.currentTime:0),"Link to this moment copied");
+      const cy=$("#b-ytlink");if(cy)cy.onclick=()=>copyText(ytAt(m,this.v?this.v.currentTime:0),"Link to this moment copied");
+      const bp=$("#b-parts");if(bp)bp.onclick=()=>askParts(m);
+      $$("[data-part]",ctrl).forEach(b=>b.onclick=()=>{if(this.v)this.v.currentTime=ps[+b.dataset.part].start});
       const ey=$("#b-edityt");if(ey)ey.onclick=()=>askYT(m);
       const bc=$("#b-cloud");if(bc)bc.onclick=()=>askCloud(m);
       this.syncRec();
@@ -1407,9 +1620,23 @@ const Match={
     const pend=aiPending&&aiPending.matchId===m.id?aiPending:null;aiPending=null;
     const back=!pend&&this._resume==null&&!this._backDone&&lastPos[m.id]?lastPos[m.id]:null;
     const resume=pend?pend.start:(this._resume??back);this._resume=null;
-    if(back&&(videoMap[m.id]||m.ytId)){this._backDone=true;toast("Picking up where you left off: "+fmt(back))}
-    if(pend){this._backDone=true;if(!videoMap[m.id]&&!m.ytId)toast("Attach the match video to watch this moment")}
+    if(back&&anyVideo(m)){this._backDone=true;toast("Picking up where you left off: "+fmt(back))}
+    if(pend){this._backDone=true;if(!anyVideo(m))toast("Attach the match video to watch this moment")}
     const playPend=()=>{if(pend&&this._key===key)this.preview(pend.start,pend.end)};
+    if(multi){
+      const chips=`<span class="srcswitch" role="group" aria-label="Halves">${ps.map(p=>`<button data-part="${p.i}" aria-pressed="false">${esc(partName(m,p.i))}</button>`).join("")}</span>`;
+      ctrl.innerHTML=tools(`${chips}<button class="btn ghost sm" id="b-parts">Videos</button>${hasY&&this.src==="yt"?`<button class="btn ghost sm" id="b-ytlink">Copy link to moment</button>`:""}`);
+      wireTools();
+      const mark=i=>$$("[data-part]",ctrl).forEach(b=>b.setAttribute("aria-pressed",String(+b.dataset.part===i)));
+      this.v=makeChain(box,m,{prefer:this.src,start:resume||0,
+        onPart:i=>{if(this._key===key)mark(i)},
+        onLength:()=>{if(this._key===key){save();this.renderTimeline(m)}},
+        onMissing:i=>{if(this._key!==key)return;box.innerHTML=`<div class="empty"><b>${esc(partName(m,i))}: no video on this device</b><span>Attach this part's file, or copy it to the cloud from a download link.</span><div class="row" style="justify-content:center"><button class="btn primary" id="b-ppick">Choose video file</button>${cloudCfg()?`<button class="btn" id="b-pcloud">From a download link</button>`:""}</div></div>`;
+          $("#b-ppick").onclick=()=>pickPartFile(m,i);const c=$("#b-pcloud");if(c)c.onclick=()=>askCloud(m,i)},
+        onReady:()=>{if(this._key===key){playPend();this.renderTimeline(m)}}});
+      restoreParts(m).then(n=>{if(n&&this._key===key){this._key=null;this.buildVideo(m)}});
+      return;
+    }
     if(this.src==="file"&&videoMap[m.id]){
       const cl=isCloud(videoMap[m.id]);
       /* a cloud video is read with CORS so frames can still be drawn (crest picker, reel export) */
@@ -1451,7 +1678,8 @@ const Match={
     if(!d){tl.innerHTML="";return}
     const cs=S.clips.filter(c=>c.matchId===m.id);
     const sel=tagState&&tagState.start!=null?`<div class="sel" style="left:${tagState.start/d*100}%;width:${Math.max(.3,((tagState.end??tagState.start+1)-tagState.start)/d*100)}%"></div>`:"";
-    tl.innerHTML=sel+cs.map(c=>{const t=byId("teams",c.teamId);return `<span class="mk" data-cid="${esc(c.id)}" title="${esc((byId("players",c.playerId)?.name||"")+" · "+(c.action||"")+" · click to edit")}" style="left:${c.start/d*100}%;width:${(c.end-c.start)/d*100}%;background:${esc(t?.primary||"#888")};box-shadow:0 0 0 1px ${esc(t?.secondary||"#fff")}"></span>`}).join("")+`<span class="ph"></span>`;
+    const hb=isMulti(m)?partsOf(m).slice(1).map(p=>`<span class="hb" style="left:${p.start/d*100}%" title="${esc(partName(m,p.i))}"></span>`).join(""):"";
+    tl.innerHTML=sel+hb+cs.map(c=>{const t=byId("teams",c.teamId);return `<span class="mk" data-cid="${esc(c.id)}" title="${esc((byId("players",c.playerId)?.name||"")+" · "+(c.action||"")+" · click to edit")}" style="left:${c.start/d*100}%;width:${(c.end-c.start)/d*100}%;background:${esc(t?.primary||"#888")};box-shadow:0 0 0 1px ${esc(t?.secondary||"#fff")}"></span>`}).join("")+`<span class="ph"></span>`;
     this.tick();
   },
   now(){return this.v?this.v.currentTime:0},
@@ -1617,7 +1845,7 @@ const Player={
     if(reel&&reel.pid===pl.id)return;
     const box=$("#p-reel");
     if(!cs.length){box.innerHTML=`<h2>Highlight reel</h2><p class="muted">No clips for this player yet. Open one of their matches, mark the start and end of a good action and assign it to them.</p>`;return}
-    const need=[...new Set(inc.map(c=>c.matchId))].filter(id=>!videoMap[id]);
+    const need=[...new Set(inc.map(c=>c.matchId))].filter(id=>{const m=byId("matches",id);return m?!allFiles(m):!videoMap[id]});
     box.innerHTML=`<div class="spread"><h2>Highlight reel</h2><div class="row"><button class="btn" id="r-play" ${inc.length?"":"disabled"}>▶ Watch</button><button class="btn primary big" id="r-export" ${inc.length?"":"disabled"}>⬇ Export video file</button></div></div>
       <p class="muted" style="margin:0">Tick the clips to include and order them with the arrows. The reel opens with a title card showing the player's details${S.settings.brand?" and closes with a card showing your details":""}.</p>
       ${need.length?`<div class="notice">${need.every(id=>byId("matches",id)?.ytId)?"Watching works straight from YouTube. To export a downloadable video file, attach the original files of these matches:":"To watch or export a video file, attach the match files:"}<div class="list">${need.map(id=>{const m=byId("matches",id);return `<div class="item"><span class="grow">${esc(matchLabel(m))}${m?.fileName?` <span class="muted">(${esc(m.fileName)})</span>`:""}</span>${m?.ytId?`<span class="muted">YouTube ✓</span>`:""}<button class="btn sm" data-attach="${esc(id)}">Attach file</button></div>`}).join("")}</div></div>`:""}
@@ -1631,9 +1859,9 @@ const Player={
     $$("[data-attach]",box).forEach(b=>b.onclick=async()=>{const m=byId("matches",b.dataset.attach);const r=await IDB.get(m.id);if(r)reconnect(m);else pickVideo(m)});
     $$("[data-inc]",box).forEach(b=>b.onchange=()=>upd("clips",b.dataset.inc,{excluded:!b.checked}));
     $$("[data-mv]",box).forEach(b=>b.onclick=()=>{const [i,d]=b.dataset.mv.split(":").map(Number);const ids=cs.map(c=>c.id);const j=i+d;[ids[i],ids[j]]=[ids[j],ids[i]];upd("players",pl.id,{reelOrder:ids})});
-    $$("[data-yl]",box).forEach(b=>b.onclick=()=>{const c=byId("clips",b.dataset.yl),m=byId("matches",c.matchId);copyText(ytLink(m.ytId,c.start),"Clip link copied, ready to paste in WhatsApp")});
-    $("#r-play").onclick=()=>{const list=inc.filter(c=>{const m=byId("matches",c.matchId);return videoMap[c.matchId]||m?.ytId});if(!list.length){toast("Attach the match files first");return}if(list.length<inc.length)toast("Playing only clips from attached matches");startReel(pl,list)};
-    $("#r-export").onclick=()=>{const miss=inc.filter(c=>!videoMap[c.matchId]);if(miss.length){toast(miss.some(c=>byId("matches",c.matchId)?.ytId)?"Video files can't be exported from YouTube. Attach the original files of the listed matches":"Attach all the listed match files first");return}exportReel(pl,inc)};
+    $$("[data-yl]",box).forEach(b=>b.onclick=()=>{const c=byId("clips",b.dataset.yl),m=byId("matches",c.matchId);copyText(ytAt(m,c.start),"Clip link copied, ready to paste in WhatsApp")});
+    $("#r-play").onclick=()=>{const list=inc.filter(c=>{const s=clipSrc(c);return s&&(s.file||s.ytId)});if(!list.length){toast("Attach the match files first");return}if(list.length<inc.length)toast("Playing only clips from attached matches");startReel(pl,list)};
+    $("#r-export").onclick=()=>{const miss=inc.filter(c=>!clipSrc(c)?.file);if(miss.length){toast(miss.some(c=>byId("matches",c.matchId)?.ytId)?"Video files can't be exported from YouTube. Attach the original files of the listed matches":"Attach all the listed match files first");return}exportReel(pl,inc)};
   }
 };
 function startReel(pl,list){
@@ -1645,7 +1873,7 @@ function startReel(pl,list){
     <div class="row" style="margin-block:8px"><button class="btn sm" id="r-prev">Previous</button><button class="btn sm" id="r-next">Next</button><button class="btn sm" id="r-stop">Close</button><span class="muted" id="r-match"></span></div>`;
   $("#r-next").onclick=()=>reelStep(1);$("#r-prev").onclick=()=>reelStep(-1);
   $("#r-stop").onclick=()=>{stopReel();Player.update()};
-  reel.timer=setInterval(()=>{if(!reel||reel.busy||!reel.active)return;const c=reel.list[reel.i];if(reel.active.currentTime>=c.end||reel.active.ended)reelStep(1)},150);
+  reel.timer=setInterval(()=>{if(!reel||reel.busy||!reel.active)return;const c=reel.list[reel.i];if(reel.active.currentTime>=(reel.end??c.end)||reel.active.ended)reelStep(1)},150);
   stage.scrollIntoView({block:"nearest",behavior:"smooth"});
   playCur();
 }
@@ -1654,17 +1882,17 @@ async function playCur(){
   const r=reel;if(!r)return;const c=r.list[r.i],m=byId("matches",c.matchId);
   const pl=byId("players",c.playerId);$("#ov-kit").innerHTML=kit(byId("teams",pl?.teamId),shirtNo(pl,m));
   $("#ov-act").textContent=c.action||"Clip";$("#ov-count").textContent=`${r.i+1}/${r.list.length}`;$("#r-match").textContent=matchLabel(m);
-  const v=$("#reel-vid");
-  if(videoMap[m.id]){
+  const v=$("#reel-vid"),cs=clipSrc(c);r.end=cs.end;   // times inside the part (half) the clip is in
+  if(cs.file){
     if(r.yt)r.yt.pause();$("#reel-ytw").hidden=true;v.hidden=false;r.active=v;
-    const src=videoMap[m.id];const go=()=>{v.currentTime=c.start;v.play().catch(()=>{});r.busy=false};
+    const src=cs.file;const go=()=>{v.currentTime=cs.start;v.play().catch(()=>{});r.busy=false};
     r.busy=true;if(v.dataset.src!==src){v.dataset.src=src;v.src=src;v.addEventListener("loadedmetadata",go,{once:true})}else go();
     return;
   }
   v.pause();v.hidden=true;$("#reel-ytw").hidden=false;r.busy=true;
   try{
-    if(!r.yt){r.yt=await makeYT($("#reel-yt"),m.ytId,msg=>{if(reel===r){toast(msg+". Skipping to the next clip");r.busy=false;reelStep(1)}});if(reel!==r){r.yt.destroy();return}}
-    if(r.yt.videoId()!==m.ytId)r.yt.load(m.ytId,c.start);else{r.yt.currentTime=c.start;r.yt.play()}
+    if(!r.yt){r.yt=await makeYT($("#reel-yt"),cs.ytId,msg=>{if(reel===r){toast(msg+". Skipping to the next clip");r.busy=false;reelStep(1)}});if(reel!==r){r.yt.destroy();return}}
+    if(r.yt.videoId()!==cs.ytId)r.yt.load(cs.ytId,cs.start);else{r.yt.currentTime=cs.start;r.yt.play()}
     r.active=r.yt;setTimeout(()=>{if(reel===r)r.busy=false},1200);
   }catch(e){toast(webOrigin()?"The YouTube player didn't load":"YouTube only plays from your published site address");r.busy=false}
 }
@@ -1763,13 +1991,13 @@ async function exportReel(pl,list,batch=null){
       const c=list[i];
       $("#x-status").textContent=`Clip ${i+1} of ${list.length}: ${c.action||"Clip"} · ${matchLabel(byId("matches",c.matchId))}`;
       rec.pause();
-      const src=videoMap[c.matchId];
+      const cs=clipSrc(c),src=cs.file;   // a match in halves: the clip plays from its half's video
       if(v.dataset.src!==src){v.dataset.src=src;v.src=src;await once(v,"loadedmetadata")}
-      v.currentTime=c.start;await once(v,"seeked");
+      v.currentTime=cs.start;await once(v,"seeked");
       draw=()=>drawFrame(ctx,W,H,v,o,c,i);draw();
       rec.resume();
       try{await v.play()}catch(e){}
-      await new Promise(res=>{const chk=()=>{if(cancelled||v.currentTime>=c.end||v.ended)res();else{prog();setTimeout(chk,40)}};chk()});
+      await new Promise(res=>{const chk=()=>{if(cancelled||v.currentTime>=cs.end||v.ended)res();else{prog();setTimeout(chk,40)}};chk()});
       v.pause();done+=c.end-c.start;prog();
     }
     if(!cancelled){
@@ -1796,7 +2024,7 @@ async function exportReel(pl,list,batch=null){
 /* one click on a match: every player with clips in it gets a video of their own, made one after another
    (home side first, then by this match's shirt number, the numbers a scanned team sheet fills in) */
 async function exportAllPlayers(m){
-  if(!videoMap[m.id]){toast(m.ytId?"Video files can't be made from YouTube. Attach the original match file first":"Attach the match file first");return}
+  if(!allFiles(m)){toast(m.ytId?"Video files can't be made from YouTube. Attach the original match file first":"Attach the match file first");return}
   const by={};S.clips.filter(c=>c.matchId===m.id&&!c.excluded&&byId("players",c.playerId)).forEach(c=>(by[c.playerId]=by[c.playerId]||[]).push(c));
   const side=p=>p.teamId===m.homeId?0:p.teamId===m.awayId?1:2,no=p=>{const n=shirtNo(p,m);return n==null||n===""?999:+n};
   const pls=Object.keys(by).map(id=>byId("players",id)).sort((a,b)=>side(a)-side(b)||no(a)-no(b)||a.name.localeCompare(b.name));
@@ -3022,10 +3250,10 @@ $("#nav-settings").onclick=()=>{
   const cloudList=async()=>{const box=$("#s-cloud-list");if(!box||!cloudCfg())return;box.innerHTML=`<p class="muted">Checking the cloud…</p>`;
     try{const r=await cloudApi("/list");
       box.innerHTML=`<p style="margin:0"><b>${gb(r.used)}</b> <span class="muted">used${r.used<10*2**30?` of the 10 GB free`:` (10 GB are free, the rest is billed by Cloudflare)`}</span></p>
-        <div class="list">${r.objects.map(o=>{const m=S.matches.find(x=>x.cloud?.name===o.name);return `<div class="item"><div class="grow"><b>${esc(m?matchLabel(m):"Not linked to a match")}</b><div class="muted">${gb(o.size)}${o.source?" · from "+esc(o.source):""}</div></div><button class="btn ghost danger sm" data-cdel="${esc(o.name)}">Delete from cloud</button></div>`}).join("")}</div>`;
+        <div class="list">${r.objects.map(o=>{const m=S.matches.find(x=>partsOf(x).some(p=>p.cloud?.name===o.name)),pi=m?partsOf(m).find(p=>p.cloud?.name===o.name).i:0;return `<div class="item"><div class="grow"><b>${esc(m?matchLabel(m)+(isMulti(m)?" ("+partName(m,pi)+")":""):"Not linked to a match")}</b><div class="muted">${gb(o.size)}${o.source?" · from "+esc(o.source):""}</div></div><button class="btn ghost danger sm" data-cdel="${esc(o.name)}">Delete from cloud</button></div>`}).join("")}</div>`;
       $$("[data-cdel]",box).forEach(b=>b.onclick=()=>armDelete(b,async()=>{const name=b.dataset.cdel;
         try{await api(`/v/${encodeURIComponent(name)}`,{method:"DELETE"})}catch(e){toast("Couldn't delete it. Try again");return}
-        S.matches.forEach(m=>{if(m.cloud?.name===name){delete m.cloud;if(isCloud(videoMap[m.id]))delete videoMap[m.id]}});save();refresh();toast("Deleted from the cloud");cloudList()}))}
+        S.matches.forEach(m=>partsOf(m).forEach(p=>{if(p.cloud?.name===name){if(p.i)delete m.parts[p.i].cloud;else delete m.cloud;if(isCloud(videoMap[p.key]))delete videoMap[p.key]}}));save();refresh();toast("Deleted from the cloud");cloudList()}))}
     catch(e){box.innerHTML=`<div class="notice">${esc(e.message)}</div>`}};
   const sa=$("#s-admin");if(sa)sa.onclick=openAdmin;
   $("#s-out").onclick=e=>armDelete(e.currentTarget,async()=>{await settled();signOut()});
